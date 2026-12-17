@@ -116,7 +116,7 @@ watch(
 </main>
 ```
 
-### Landmarks {#landmarks}
+### 地标 {#landmarks}
 
 [Landmark](https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Roles/landmark_role) 会为应用中的章节提供访问规划。依赖辅助技术的用户可以跳过内容直接导航到应用的每个部分。你可以使用 [ARIA role](https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Roles) 帮助你实现这个目标。
 
@@ -131,7 +131,7 @@ watch(
 | form    | role="form"          | 表单相关元素的集合 |
 | section | role="region"        | 相关的且用户可能会导航至此的内容。必须为该元素提供 label |
 
-[阅读更多有关标题的细节](https://www.w3.org/TR/wai-aria-1.2/#landmark_roles)
+[阅读更多有关地标的细节](https://www.w3.org/TR/wai-aria-1.2/#landmark_roles)
 
 ## 语义化表单 {#semantic-forms}
 
