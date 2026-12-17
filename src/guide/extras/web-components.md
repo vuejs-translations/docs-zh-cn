@@ -492,7 +492,7 @@ declare module 'vue' {
 
 自定义元素的作者不应该从他们的库中自动导出特定框架的自定义元素类型定义，例如他们不应该同时从 `index.ts` 文件中导出它们以及库的其余部分，否则用户将会遇到意外的模块扩展错误。用户应该导入他们需要的特定框架的类型定义文件。
 
-## Web Components vs. Vue Components {#web-components-vs-vue-components}
+## Web Components vs. Vue 组件 {#web-components-vs-vue-components}
 
 一些开发者认为应该避免使用框架专有的组件模型，而改为全部使用自定义元素来构建应用，因为这样可以使应用“永不过时”。在这里，我们将解释为什么我们认为这样的想法过于简单。
 
