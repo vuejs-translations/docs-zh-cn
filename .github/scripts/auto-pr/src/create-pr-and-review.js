@@ -11,12 +11,12 @@ function readArtifactFiles({ conflictFiles, changedFiles }) {
   let resolvedConflictFiles = conflictFiles;
   let resolvedChangedFiles = changedFiles;
 
-  if (!resolvedConflictFiles && existsSync(TODO_PATH)) {
+  if (resolvedConflictFiles == null && existsSync(TODO_PATH)) {
     const items = JSON.parse(readFileSync(TODO_PATH, "utf-8"));
     resolvedConflictFiles = [...new Set(items.map((i) => i.file))].join(",");
   }
 
-  if (!resolvedChangedFiles && existsSync(DONE_PATH)) {
+  if (resolvedChangedFiles == null && existsSync(DONE_PATH)) {
     const items = JSON.parse(readFileSync(DONE_PATH, "utf-8"));
     resolvedChangedFiles = [...new Set(items.map((i) => i.file))].join(",");
   }
@@ -36,6 +36,8 @@ export function buildPrBody({
   changedFiles,
   ignoreGlobs = "",
   detectChangedFiles = "",
+  syncedFiles = [],
+  githubRepository = "vuejs-translations/docs-zh-cn",
 }) {
   let body = `## Upstream Sync\n\n`;
 
@@ -62,6 +64,20 @@ export function buildPrBody({
       .split(",")
       .map((f) => `- ${f.trim()}`)
       .join("\n");
+    body += "\n";
+  }
+
+  if (Array.isArray(syncedFiles) && syncedFiles.length > 0) {
+    body += `### Already synced in main (excluded from this PR)\n`;
+    body += `The upstream compare range above also changes these paths, but \`main\` already contains equivalent changes synced by community PRs. They are intentionally excluded from this PR to avoid duplicate translation or rollback:\n\n`;
+    for (const entry of syncedFiles) {
+      const commits = Array.isArray(entry.commits) ? entry.commits : [];
+      const links = commits
+        .filter(Boolean)
+        .map((hash) => `[\`${hash.slice(0, 7)}\`](https://github.com/${githubRepository}/commit/${hash})`)
+        .join(", ");
+      body += `- ${entry.file}${links ? ` — merged in ${links}` : ""}\n`;
+    }
     body += "\n";
   }
 
@@ -106,8 +122,9 @@ export async function createPrAndRequestReview(options = {}) {
   const skipCreatePr = options.skipCreatePr ?? process.env.CREATE_PR !== "true";
 
   const { conflictFiles, changedFiles } = readArtifactFiles({
-    conflictFiles: options.conflictFiles || process.env.CONFLICT_FILES,
-    changedFiles: options.changedFiles || process.env.CHANGED_FILES,
+    // 注意用 ?? ：空字符串表示「确实没有变更」，不能再去读旧的 todo/done 文件兜底
+    conflictFiles: options.conflictFiles ?? process.env.CONFLICT_FILES,
+    changedFiles: options.changedFiles ?? process.env.CHANGED_FILES,
   });
 
   const title = `Sync(autopr) #${upstreamHash || "(unknown-hash)"} — upstream merge & translate`;
@@ -120,6 +137,8 @@ export async function createPrAndRequestReview(options = {}) {
     changedFiles,
     ignoreGlobs: options.ignoreGlobs,
     detectChangedFiles: options.detectChangedFiles,
+    syncedFiles: options.syncedFiles,
+    githubRepository: repo,
   });
 
   if (local) {

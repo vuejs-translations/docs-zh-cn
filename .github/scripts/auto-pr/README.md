@@ -126,10 +126,12 @@ flowchart LR
 
 关键步骤：
 
-1. **检测变更**：`detect-changes.js` 通过 `git rev-list --count` 和 `git diff --name-only --diff-filter=ACMR` 对比 `origin/sync..origin/upstream`，列出变更的 `.md` 文件
-2. **同步 PR 保护**：`checkExistingSyncPr()` 调用 `gh pr list --label "从英文版同步" --state open`，若存在 review 中的 sync PR 则写入 `blocked` 状态并跳过
-3. **合并上游**：`git merge origin/upstream --no-edit`
-4. **冲突解析** (`resolve-conflicts.js`)：
+1. **检测变更**：`detect-changes.js` 通过 `git rev-list --count` 和三点 diff（`git diff --name-only --diff-filter=ACMR HEAD...origin/upstream`）对比当前 sync 基线与 upstream，只列出 upstream 实际改动的 `.md` 文件（不再把中文译文和英文原文的整体差异都算进来）
+2. **main 基线**：`git checkout -B sync origin/main`，sync 每次都以最新 main 为基线重建，避免把旧 sync 上的旧译文/旧 lockfile 反向带回 PR
+3. **剔除 main 已同步的文件**：`detect-changes.js` 的 `findAlreadySyncedFiles()` 对比 upstream 相对上次同步的 hunk 与 main 自上次并入 sync 以来的 hunk 行范围；如果 upstream 的每个 hunk 在 main 上都有对应改动（社区 PR 已翻译/同步），就保留 main 的版本，不进入翻译队列
+4. **同步 PR 保护**：`checkExistingSyncPr()` 调用 `gh pr list --label "从英文版同步" --state open`，若存在 review 中的 sync PR 则写入 `blocked` 状态并跳过
+5. **合并上游**：`git merge origin/upstream --no-edit`；合并后把 main 已同步的文件恢复为 main 版本
+6. **冲突解析** (`resolve-conflicts.js`)：
 
 - 按文件类型采用不同策略：
   - `pnpm-lock.yaml` → 整文件接受 theirs (`git checkout --theirs`)
@@ -241,6 +243,33 @@ interface AutoprState {
 
 ---
 
+### 剔除 main 已经同步过的改动
+
+社区经常会用 PR 小范围翻译 upstream 的改动，并先一步合入 main。旧的 prepare 直接
+在旧的 `origin/sync` 上 merge upstream，于是这些文件会被再次翻译、以不同措辞覆盖
+main，甚至把 main 上更新的修复/依赖版本改回旧值（例如 PR #1197）。
+
+现在的 prepare：
+
+1. 以 `origin/main` 为基线重建 `sync`；
+2. 用 `detect-changes.js` 的 `findAlreadySyncedFiles()` 判断哪些 upstream 改动已经由 main 同步：
+   - upstream hunk 范围 = `merge-base(main, upstream)..upstream`
+   - main hunk 范围 = `merge-base(main, sync)..main`
+   - upstream 的每个 hunk 都落在 main 的某个 hunk 范围内 → 该文件保留 main 版本，
+     不进入 `todo-translation.json`，也不会出现在 PR 的 markdown 变更中；
+   - 有任一 hunk 没被覆盖 → 该文件仍走合并 + AI 翻译流程；
+   - 只升级了 `pnpm-lock.yaml`（`package.json` / `pnpm-workspace.yaml` 未变）的上游
+     dependabot 变更视为已同步，避免把 main 上更新的依赖版本降级；
+3. 合并 upstream 后把已同步文件 `git checkout <main> -- <file>` 恢复为 main 版本。
+
+被剔除的文件会写进 PR 正文的 `Already synced in main (excluded from this PR)` 栏，
+并附上 `vuejs-translations/docs-zh-cn` 上完成同步的提交链接，方便对照 upstream compare 范围。
+
+提交前还会检查 staging 中是否有残留的 git 冲突标记，防止 `<<<<<<<` 被提交进 PR
+（旧的冲突正则无法匹配 ours 为空的冲突块，quick-start.md 曾因此带入冲突标记）。
+
+---
+
 ## 本地测试指南
 
 在本地分步测试 Auto-PR 工作流，避免每次都要推送到 GitHub Actions。
@@ -251,7 +280,7 @@ interface AutoprState {
 |------|------|
 | Node.js >= 18 | 运行 JS 脚本 |
 | pnpm | 安装仓库依赖 |
-| git 分支状态 | 建议在临时 worktree 中从 `origin/sync` 开始测试 |
+| git 分支状态 | 建议在临时 worktree 中从 `origin/main` 开始测试 |
 | Claude CLI | 本地默认翻译 provider（翻译阶段需要） |
 | GH Token | 仅在需要实际创建 PR 时配置；本地默认 dry-run |
 
@@ -261,8 +290,9 @@ interface AutoprState {
 pnpm install
 
 # 推荐：在临时 worktree 中测试
-git fetch origin upstream sync
-git worktree add -b autopr-local-test ../vue-docs-autopr-test origin/sync
+git fetch origin main upstream sync
+# 本地测试同样以最新 main 为基线（与 CI 的 prepare 一致）
+git worktree add -b autopr-local-test ../vue-docs-autopr-test origin/main
 cd ../vue-docs-autopr-test
 pnpm install
 
