@@ -218,6 +218,51 @@ export default defineComponent({
 })
 ```
 
+## 为组件插槽标注类型 {#typing-component-slots}
+
+在 `<script setup>` 中，可以使用 `defineSlots()` 宏 <sup class="vt-badge" data-text="3.3+" /> 为插槽标注类型。它接受一个类型字面量，其中每个键是插槽名，每个值是接收该插槽 props 的函数：
+
+```vue
+<script setup lang="ts">
+defineSlots<{
+  default(props: { msg: string }): any
+}>()
+</script>
+
+<template>
+  <slot msg="hello" />
+</template>
+```
+
+虽然 Vue 可以根据模板中 `<slot>` 的用法推导插槽类型，但 `defineSlots()` 允许你显式声明约定，使父组件对插槽名和插槽 props 拥有更好的类型检查和自动补全。更多细节请参考 [defineSlots()](/api/sfc-script-setup#defineslots)。
+
+### 在递归组件中转发插槽 {#forwarding-slots-in-recursive-components}
+
+组件可以通过 `<template #default="slotProps"><slot v-bind="slotProps" /></template>` 将插槽的所有 props 转发给子组件的插槽。当该子组件就是组件自身时，即[递归组件](/api/sfc-script-setup#recursive-components)，TypeScript 无法推导 `slotProps` 的类型，并会报告 `'slotProps' implicitly has type 'any'`，除非使用 `defineSlots()` 显式声明插槽类型：
+
+<script setup lang="ts">
+const props = defineProps<{ tier: number }>()
+
+defineSlots<{
+  default(props: { value: number }): any
+}>()
+</script>
+
+<template>
+  <div>
+    <TreeNode v-if="props.tier > 1" :tier="props.tier - 1">
+      <template #default="slotProps">
+        <slot v-bind="slotProps" />
+      </template>
+    </TreeNode>
+    <div v-else>
+      <slot :value="props.tier" />
+    </div>
+  </div>
+</template>
+```
+
+
 ## 为 `ref()` 标注类型 {#typing-ref}
 
 ref 会根据初始化时的值推导其类型：
