@@ -394,7 +394,7 @@ const state = reactive({ count: 0 })
 
 `reactive()` 将深层地转换对象：当访问嵌套对象时，它们也会被 `reactive()` 包装。当 ref 的值是一个对象时，`ref()` 也会在内部调用它。与浅层 ref 类似，这里也有一个 [`shallowReactive()`](/api/reactivity-advanced#shallowreactive) API 可以选择退出深层响应性。
 
-### Reactive Proxy vs. Original \*\* {#reactive-proxy-vs-original-1}
+### 响应式代理 vs. 原始对象 \*\* {#reactive-proxy-vs-original-1}
 
 值得注意的是，`reactive()` 返回的是一个原始对象的 [Proxy](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy)，它和原始对象是不相等的：
 
