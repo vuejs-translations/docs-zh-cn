@@ -329,7 +329,7 @@ export class SomeElement extends HTMLElement {
 customElements.define('some-element', SomeElement)
 
 // 这是一个包含 SomeElement 属性列表的类型定义
-// 这些属性将用于框架模板 (如 Vue SFC 模板 的类型检查
+// 这些属性将用于框架模板 (如 Vue SFC 模板) 的类型检查
 // 其他属性将不会暴露
 export type SomeElementAttributes = 'foo' | 'bar'
 
