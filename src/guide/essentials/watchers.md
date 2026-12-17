@@ -496,7 +496,7 @@ export default {
 
 默认情况下，侦听器回调会在父组件更新 (如有) **之后**、所属组件的 DOM 更新**之前**被调用。这意味着如果你尝试在侦听器回调中访问所属组件的 DOM，那么 DOM 将处于更新前的状态。
 
-### Post Watchers {#post-watchers}
+### 后置侦听器 {#post-watchers}
 
 如果想在侦听器回调中能访问被 Vue 更新**之后**的所属组件的 DOM，你需要指明 `flush: 'post'` 选项：
 
