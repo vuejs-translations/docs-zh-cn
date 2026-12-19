@@ -1,8 +1,8 @@
 import { execFileSync, execSync } from "child_process";
-import { existsSync, unlinkSync } from "fs";
+import { existsSync, readFileSync, unlinkSync } from "fs";
 import { resolve } from "path";
-import { detectChanges } from "../src/detect-changes.js";
-import { resolveConflicts } from "../src/resolve-conflicts.js";
+import { detectChanges, findAlreadySyncedFiles } from "../src/detect-changes.js";
+import { resolveConflicts, hasConflictMarkers } from "../src/resolve-conflicts.js";
 import { translateConflicts } from "../src/translator.js";
 import { applyTranslations } from "../src/apply-translations.js";
 import { collectMergeInfo } from "../src/collect-merge-info.js";
@@ -61,6 +61,31 @@ function ensureCleanWorkingTree() {
   process.exit(1);
 }
 
+// 提交前兜底检查：任何 staging 中的文件都不允许残留 git 冲突标记。
+// resolve-conflicts 已经能正确处理空 ours/theirs 的冲突块，这里防止未来
+// 再出现解析失败时把 <<<<<<< / ======= / >>>>>>> 提交进 PR。
+function assertNoConflictMarkers() {
+  const output = commandOutput("git diff --cached --name-only --diff-filter=ACMR");
+  const files = output ? output.split("\n").filter(Boolean) : [];
+  const offenders = [];
+
+  for (const file of files) {
+    const fullPath = resolve(ROOT, file);
+    if (!existsSync(fullPath)) continue;
+    if (hasConflictMarkers(readFileSync(fullPath, "utf-8"))) {
+      offenders.push(file);
+    }
+  }
+
+  if (offenders.length > 0) {
+    throw new Error(
+      `Refusing to commit files with unresolved git conflict markers:\n${offenders
+        .map((file) => `  - ${file}`)
+        .join("\n")}`,
+    );
+  }
+}
+
 function configureGitUser() {
   if (isLocal()) return; // 本地不改用户配置
   command('git config user.name "github-actions[bot]"');
@@ -96,6 +121,8 @@ async function prepareStage() {
   const upstreamBranch = process.env.UPSTREAM_BRANCH || "upstream";
   const syncBranch = process.env.SYNC_BRANCH || "sync";
   const targetBranch = process.env.TARGET_BRANCH || "main";
+  const upstreamRef = `origin/${upstreamBranch}`;
+  const mainRef = `origin/${targetBranch}`;
 
   console.log("Stage 1/3: prepare before AI translation");
   removeGeneratedArtifacts();
@@ -103,10 +130,36 @@ async function prepareStage() {
   if (!isLocal()) {
     command(`git fetch origin ${upstreamBranch}`, { inherit: true });
     command(`git fetch origin ${syncBranch}`, { inherit: true });
-    // 切换到 sync 分支，确保 merge、commit、push 都以 sync 为目标
-    command(`git checkout -B ${syncBranch} origin/${syncBranch}`, { inherit: true });
+    command(`git fetch origin ${targetBranch}`, { inherit: true });
     // 创建本地 upstream 分支指向 origin/upstream，供后续 git diff/merge-base 使用
     command(`git branch -f ${upstreamBranch} origin/${upstreamBranch}`, { inherit: true });
+  }
+
+  // 计算 main 已经同步过的 upstream 改动。必须在把 sync 重置到 main 之前比较：
+  // 先基于最新 main 算出哪些文件无需再带入，再把 sync 基线切到 main。
+  let alreadySyncedEntries = [];
+  try {
+    alreadySyncedEntries = findAlreadySyncedFiles({
+      mainRef,
+      upstreamRef,
+      previousSyncRef: `origin/${syncBranch}`,
+    });
+    const alreadySyncedFiles = alreadySyncedEntries.map((entry) => entry.file);
+    if (alreadySyncedFiles.length > 0) {
+      console.log(
+        `Files already synced in ${targetBranch} (will be excluded from sync changes): ${alreadySyncedFiles.join(", ")}`,
+      );
+    }
+  } catch (err) {
+    console.warn("Failed to detect files already synced in main:", err.message);
+  }
+
+  if (!isLocal()) {
+    // 关键：始终以最新 main 为基线重建 sync。
+    // 旧 sync 里可能残留上一次自动翻译的旧措辞 / 旧 lockfile，直接合并会把它们
+    // 反向带回 PR（覆盖社区 PR 已合并到 main 的更新）。需要同步的 upstream 变更
+    // 会在下面重新合并、翻译。
+    command(`git checkout -B ${syncBranch} ${mainRef}`, { inherit: true });
   }
 
   const syncBaseHash = getSyncBaseHash(upstreamBranch);
@@ -122,6 +175,11 @@ async function prepareStage() {
     upstream_behind_count: detected.upstream_behind_count,
     // 特定文件跳过翻译，命中这个 glob 匹配的文件，不会在 todo-translation.json 中生成
     ignore_globs: IGNORE_GLOBS,
+    // main 已经同步过的文件（保留 main 版本，不进入翻译队列/PR 变更）
+    already_synced_files: alreadySyncedEntries.map((entry) => entry.file).join(","),
+    already_synced_details: alreadySyncedEntries,
+    // 本次 sync 分支的基线（main）提交，用于统计 PR 的真实变更文件
+    target_base_hash: commandOutput(`git rev-parse ${mainRef}`),
   };
 
   // 打印被 IGNORE_GLOBS 忽略的文件清单
@@ -173,10 +231,32 @@ async function prepareStage() {
     console.log("Merge has conflicts. Resolving conflict blocks before translation.");
   }
 
+  // 把 main 已经同步过的文件恢复为 main 的版本：
+  // - 有冲突时，上面 merge 留下的是带 theirs 的冲突标记/上游英文，不能直接采用；
+  // - 无冲突时（merge 已自动 commit），也可能把 main 上更新的措辞/lockfile 改回旧版本。
+  const restoredEntries = [];
+  if (alreadySyncedEntries.length > 0) {
+    console.log("\nmain 已经同步过的文件，保留 main 版本，不纳入本次 sync 变更：");
+    for (const entry of alreadySyncedEntries) {
+      const file = entry.file;
+      try {
+        git(["checkout", mainRef, "--", file]);
+        git(["add", "--", file]);
+        restoredEntries.push(entry);
+        console.log(`  ⏭️  ${file}`);
+      } catch (err) {
+        console.warn(`  ⚠️  无法恢复 ${file}，将按普通流程处理: ${err.message}`);
+      }
+    }
+  }
+
   // 无论是否有冲突，都要检测新文件/修改文件加入翻译队列
   // 先写入 state（含 ignore_globs），供 resolveConflicts 读取过滤
   writeState({
     ...baseState,
+    already_synced_files: restoredEntries.map((entry) => entry.file).join(","),
+    already_synced_details: restoredEntries,
+    target_base_hash: commandOutput(`git rev-parse ${mainRef}`),
     existing_sync_pr_count: existingSyncPrCount,
     merge_result: mergeStatus,
     merge_status: mergeStatus,
@@ -281,12 +361,15 @@ async function submitStage() {
   const info = collectMergeInfo({
     mergeStatus: state.merge_status,
     detectChangedFiles: state.detect_changed_files,
+    baseRef: state.target_base_hash,
+    alreadySynced: state.already_synced_details || [],
   });
   const nextState = {
     ...state,
     merge_result: info.merge_result,
     conflict_files: info.conflict_files,
     changed_files: info.changed_files,
+    synced_files: info.synced_files,
     create_pr: isTruthy(process.env.CREATE_PR),
   };
   writeState(nextState);
@@ -297,6 +380,7 @@ async function submitStage() {
     console.log("[skip-create-pr] CREATED_PR=false, skipping commit and push.");
   } else {
     command("git add -A", { inherit: true });
+    assertNoConflictMarkers();
 
     let hasStagedChanges = false;
     try {
@@ -317,6 +401,22 @@ sync #${nextState.upstream_hash}`;
       git(["commit", "-m", message]);
     }
 
+    // 提交后检查相对本次 main 基线的净 diff：如果为空（例如本轮 upstream 改动
+    // 全部被判定为 main 已同步，翻译结果也与 main 一致），不要强推一个与 main
+    // 内容相同的 sync 分支，也不要创建空 PR。
+    let hasChangesToSubmit = false;
+    try {
+      command(`git diff --quiet ${nextState.target_base_hash} HEAD --`);
+    } catch (err) {
+      if (err.status !== 1) throw err;
+      hasChangesToSubmit = true;
+    }
+
+    if (!hasChangesToSubmit) {
+      console.log("No changes to submit. Skipping push and PR creation.");
+      return;
+    }
+
     git(["push", "origin", nextState.sync_branch, "--force-with-lease"]);
   }
 
@@ -333,6 +433,7 @@ sync #${nextState.upstream_hash}`;
     skipCreatePr: !nextState.create_pr,
     ignoreGlobs: nextState.ignore_globs,
     detectChangedFiles: nextState.detect_changed_files,
+    syncedFiles: nextState.synced_files,
     githubRepository: process.env.GITHUB_REPOSITORY,
     ghToken: process.env.GH_TOKEN || process.env.GITHUB_TOKEN,
   });
