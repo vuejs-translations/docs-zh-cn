@@ -15,10 +15,15 @@ const git = SimpleGit(ROOT);
 //   1. U0 = merge-base(main, upstream)，即上一次同步到的 upstream 位置。
 //   2. M0 = merge-base(main, sync)，即 sync 上一次并入 main 的位置。
 //   3. upstream 从 U0 到 upstream 的每个 hunk，都能在 main 从 M0 到 main 的
-//      改动中找到行范围重叠的 hunk → 这些上游改动在 main 上已有对应修改
-//      （通常就是翻译），保留 main 版本，不再翻译/不再带入 sync。
-//   4. 只要有一个 upstream hunk 在 main 上没有对应修改，这个文件仍按原有流程
-//      合并、翻译。
+//      改动中找到行范围重叠、且覆盖行数不少于 upstream hunk 的改动。
+//   4. 行号重叠只是提示，不能直接当结论：中文版可能有额外前言等导致行号偏移，
+//      也可能 main 只同步了同一个 hunk 里的一部分改动。只有再确认下面任一情况
+//      才真正剔除：
+//        - git merge main×upstream 在该文件上真的冲突（两边改的是同一处，
+//          保留 main 版本的译文即可）；
+//        - git 能干净合并，且合并结果和 main 的内容完全一致（没有新内容要翻译）。
+//      否则走正常合并/翻译流程，避免把 git 已干净合并的新改动恢复掉。
+//   5. 只要有一个 upstream hunk 没有满足第 3 步，这个文件不参与剔除。
 // ============================================================
 
 function gitRaw(args) {
@@ -57,13 +62,21 @@ export function rangesOverlap(a, b) {
 }
 
 /**
- * upstream 的所有改动是否都能在 main 的改动中找到重叠的行范围。
+ * upstream 的每个 hunk 是否都能在 main 的改动中找到对应：
+ * 有行范围重叠，且 main 的 hunk 改动范围不比 upstream 的 hunk 小。
+ * 只要求"有重叠"会把 main 只改了一行的区域当成覆盖了 upstream 改多行的 hunk；
+ * 这里要求 main 的改动范围至少覆盖同样多的行，范围不足时走正常合并/翻译。
  */
 export function isFileCoveredByMain(upstreamRanges, mainRanges) {
   if (upstreamRanges.length === 0) return false;
-  return upstreamRanges.every((upstreamRange) =>
-    mainRanges.some((mainRange) => rangesOverlap(upstreamRange, mainRange)),
-  );
+  return upstreamRanges.every((upstreamRange) => {
+    const upstreamLength = upstreamRange[1] - upstreamRange[0] + 1;
+    return mainRanges.some(
+      (mainRange) =>
+        rangesOverlap(upstreamRange, mainRange) &&
+        mainRange[1] - mainRange[0] + 1 >= upstreamLength,
+    );
+  });
 }
 
 function getChangedFiles(fromRef, toRef) {
@@ -98,6 +111,41 @@ function getCoveringMainCommits(mainRef, file, mainRanges) {
   return [...commits];
 }
 
+// 只在内存中的 merge 预览（不改 worktree）：
+// - conflictedFiles：main 与 upstream 真正产生冲突的文件；
+// - tree：无冲突文件合并后的树。可用来确认"干净合并后内容是否已经和 main 相同"。
+// 行号重叠只是提示，不能再把 git 自己都能干净合并的新改动当作"已同步"。
+function getMergePreview(mainRef, upstreamRef) {
+  let stdout;
+  try {
+    stdout = gitRaw(["merge-tree", "--write-tree", "--name-only", mainRef, upstreamRef]);
+  } catch (err) {
+    // merge-tree 有冲突时退出码为 1，但 stdout 里仍有树和冲突文件清单
+    if (err.status !== 1 || typeof err.stdout !== "string") throw err;
+    stdout = err.stdout;
+  }
+
+  const lines = stdout.split("\n");
+  const tree = (lines[0] || "").trim();
+  const conflictedFiles = new Set();
+  for (const line of lines.slice(1)) {
+    const trimmed = line.trim();
+    if (!trimmed) break;
+    conflictedFiles.add(trimmed);
+  }
+  return { tree, conflictedFiles };
+}
+
+function hasSameBlobInMerge(mergeTree, mainRef, file) {
+  try {
+    const mergedBlob = gitRaw(["rev-parse", `${mergeTree}:${file}`]).trim();
+    const mainBlob = gitRaw(["rev-parse", `${mainRef}:${file}`]).trim();
+    return mergedBlob === mainBlob;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 找出 upstream 相对上次同步有改动、且 main 已经同步过的文件。
  *
@@ -120,6 +168,7 @@ export function findAlreadySyncedFiles({ mainRef, upstreamRef, previousSyncRef }
   const upstreamChangedManifests = upstreamFiles.some(
     (file) => file === "package.json" || file === "pnpm-workspace.yaml",
   );
+  const mergePreview = getMergePreview(mainRef, upstreamRef);
 
   const covered = [];
   for (const file of upstreamFiles) {
@@ -137,6 +186,17 @@ export function findAlreadySyncedFiles({ mainRef, upstreamRef, previousSyncRef }
     const upstreamRanges = getHunkRanges(upstreamBase, upstreamRef, file);
     const mainRanges = getHunkRanges(mainBase, mainRef, file);
     if (!isFileCoveredByMain(upstreamRanges, mainRanges)) continue;
+
+    // 行号范围匹配只是提示。只有两种情况才能确认：
+    // 1) git merge 在这里真的冲突（说明两边改的是同一处，保留 main 的译文即可）；
+    // 2) git 能干净合并，且合并结果里这个文件和 main 完全一致（没有新内容要翻译）。
+    // 否则（例如两边在不同行上改动、行号因中文前言偏移而巧合重叠）走正常合并/翻译流程。
+    if (
+      !mergePreview.conflictedFiles.has(file) &&
+      !hasSameBlobInMerge(mergePreview.tree, mainRef, file)
+    ) {
+      continue;
+    }
 
     const overlappingMainRanges = mainRanges.filter((mainRange) =>
       upstreamRanges.some((upstreamRange) => rangesOverlap(upstreamRange, mainRange)),
