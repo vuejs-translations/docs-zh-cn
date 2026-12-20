@@ -128,7 +128,7 @@ flowchart LR
 
 1. **检测变更**：`detect-changes.js` 通过 `git rev-list --count` 和三点 diff（`git diff --name-only --diff-filter=ACMR HEAD...origin/upstream`）对比当前 sync 基线与 upstream，只列出 upstream 实际改动的 `.md` 文件（不再把中文译文和英文原文的整体差异都算进来）
 2. **main 基线**：`git checkout -B sync origin/main`，sync 每次都以最新 main 为基线重建，避免把旧 sync 上的旧译文/旧 lockfile 反向带回 PR
-3. **剔除 main 已同步的文件**：`detect-changes.js` 的 `findAlreadySyncedFiles()` 对比 upstream 相对上次同步的 hunk 与 main 自上次并入 sync 以来的 hunk 范围；行号重叠只作为提示，还要用 git merge 预览确认「真的冲突」或「干净合并后与 main 完全一致」才剔除，否则走正常合并/翻译（避免误删 git 已干净合并的新改动）
+3. **剔除 main 已同步的文件**：`detect-changes.js` 的 `findAlreadySyncedFiles()` 对比 upstream 相对上次同步的 hunk 与 main 自上次并入 sync 以来的 hunk 范围；先检查 main 的改动是否完整覆盖上游的行范围，还要用 git merge 预览确认「真的冲突」或「干净合并后与 main 完全一致」才剔除，否则走正常合并/翻译（避免误删 git 已干净合并的新改动）
 4. **同步 PR 保护**：`checkExistingSyncPr()` 调用 `gh pr list --label "从英文版同步" --state open`，若存在 review 中的 sync PR 则写入 `blocked` 状态并跳过
 5. **合并上游**：`git merge origin/upstream --no-edit`；合并后把 main 已同步的文件恢复为 main 版本
 6. **冲突解析** (`resolve-conflicts.js`)：
@@ -255,7 +255,7 @@ main，甚至把 main 上更新的修复/依赖版本改回旧值（例如 PR #1
 2. 用 `detect-changes.js` 的 `findAlreadySyncedFiles()` 判断哪些 upstream 改动已经由 main 同步：
    - upstream hunk 范围 = `merge-base(main, upstream)..upstream`
    - main hunk 范围 = `merge-base(main, sync)..main`
-   - upstream 的每个 hunk 都能在 main 找到行范围重叠、且改动行数不少于它的 hunk 只是前提；
+   - upstream 的每个 hunk 都要被 main 的某个 hunk 完整包含。例如 main 改了第 1–2 行、upstream 改了第 2–3 行，两边都改了两行，但第 3 行并未同步；
    - 还必须通过 `git merge-tree` 预览确认：该文件在 main×upstream 合并里真的冲突，或能干净合并且结果与 main 完全相同。只有这两类才保留 main 版本，不进入 `todo-translation.json`，也不会出现在 PR 的 markdown 变更中；行号偏移造成的假重叠、main 只同步了 hunk 一部分改动、git 能干净合并出新内容的情况都走正常合并 + AI 翻译；
    - 只升级了 `pnpm-lock.yaml`（`package.json` / `pnpm-workspace.yaml` 未变）的上游
      dependabot 变更视为已同步，避免把 main 上更新的依赖版本降级；
