@@ -15,8 +15,8 @@ const git = SimpleGit(ROOT);
 //   1. U0 = merge-base(main, upstream)，即上一次同步到的 upstream 位置。
 //   2. M0 = merge-base(main, sync)，即 sync 上一次并入 main 的位置。
 //   3. upstream 从 U0 到 upstream 的每个 hunk，都能在 main 从 M0 到 main 的
-//      改动中找到行范围重叠、且覆盖行数不少于 upstream hunk 的改动。
-//   4. 行号重叠只是提示，不能直接当结论：中文版可能有额外前言等导致行号偏移，
+//      改动中找到一个覆盖其全部行的 hunk。
+//   4. 行范围满足包含关系也只是初筛，不能直接当结论：中文版可能有额外前言等导致行号偏移，
 //      也可能 main 只同步了同一个 hunk 里的一部分改动。只有再确认下面任一情况
 //      才真正剔除：
 //        - git merge main×upstream 在该文件上真的冲突（两边改的是同一处，
@@ -61,22 +61,12 @@ export function rangesOverlap(a, b) {
   return a[0] <= b[1] && b[0] <= a[1];
 }
 
-/**
- * upstream 的每个 hunk 是否都能在 main 的改动中找到对应：
- * 有行范围重叠，且 main 的 hunk 改动范围不比 upstream 的 hunk 小。
- * 只要求"有重叠"会把 main 只改了一行的区域当成覆盖了 upstream 改多行的 hunk；
- * 这里要求 main 的改动范围至少覆盖同样多的行，范围不足时走正常合并/翻译。
- */
+// 两个 hunk 即使等长且相交，也可能各有一行在对方的范围外。
 export function isFileCoveredByMain(upstreamRanges, mainRanges) {
   if (upstreamRanges.length === 0) return false;
-  return upstreamRanges.every((upstreamRange) => {
-    const upstreamLength = upstreamRange[1] - upstreamRange[0] + 1;
-    return mainRanges.some(
-      (mainRange) =>
-        rangesOverlap(upstreamRange, mainRange) &&
-        mainRange[1] - mainRange[0] + 1 >= upstreamLength,
-    );
-  });
+  return upstreamRanges.every(([start, end]) =>
+    mainRanges.some(([mainStart, mainEnd]) => mainStart <= start && end <= mainEnd),
+  );
 }
 
 function getChangedFiles(fromRef, toRef) {
@@ -114,7 +104,7 @@ function getCoveringMainCommits(mainRef, file, mainRanges) {
 // 只在内存中的 merge 预览（不改 worktree）：
 // - conflictedFiles：main 与 upstream 真正产生冲突的文件；
 // - tree：无冲突文件合并后的树。可用来确认"干净合并后内容是否已经和 main 相同"。
-// 行号重叠只是提示，不能再把 git 自己都能干净合并的新改动当作"已同步"。
+// 行范围满足包含关系也只是初筛，不能再把 git 自己都能干净合并的新改动当作"已同步"。
 function getMergePreview(mainRef, upstreamRef) {
   let stdout;
   try {
