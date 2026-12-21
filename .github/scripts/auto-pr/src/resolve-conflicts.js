@@ -1,9 +1,100 @@
 import { execSync } from "child_process";
-import { existsSync, readFileSync, writeFileSync } from "fs";
+import { readFileSync, writeFileSync } from "fs";
 import { resolve } from "path";
 import { AUTO_PR_DIR, isDirectRun, isFileIgnored, isGlobMatch, readState } from "./helpers.js";
 
 const TODO_PATH = resolve(AUTO_PR_DIR, "todo-translation.json");
+
+// ============================================================
+// Git 冲突标记的逐行解析
+//
+// 之前用正则匹配冲突块，要求 `<<<<<<<` 和 `=======` 之间至少有一行内容，
+// 因此 "ours 为空" 的冲突块（例如仅在上游新增了一段代码）会匹配失败，
+// 冲突标记会被原样提交进 PR（见 quick-start.md）。这里改为逐行扫描，
+// 允许 ours / theirs 为空。
+// ============================================================
+
+function isStartMarker(line) {
+  return line.startsWith("<<<<<<<");
+}
+
+function isSeparator(line) {
+  return line.startsWith("=======");
+}
+
+function isEndMarker(line) {
+  return line.startsWith(">>>>>>>");
+}
+
+/**
+ * 返回内容中所有冲突块。
+ * @param {string} content
+ * @returns {{ startLine: number, endLine: number, ours: string, theirs: string }[]}
+ *   startLine / endLine 为 1-based，均指向冲突标记所在行。
+ */
+export function parseConflictBlocks(content) {
+  const lines = content.split("\n");
+  const blocks = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    if (!isStartMarker(lines[i])) {
+      i++;
+      continue;
+    }
+
+    const start = i;
+    const ours = [];
+    let j = i + 1;
+    while (j < lines.length && !isSeparator(lines[j])) {
+      ours.push(lines[j]);
+      j++;
+    }
+    if (j >= lines.length) break; // 缺少分隔符，视作未闭合
+    j++; // skip separator
+
+    const theirs = [];
+    let k = j;
+    while (k < lines.length && !isEndMarker(lines[k])) {
+      theirs.push(lines[k]);
+      k++;
+    }
+    if (k >= lines.length) break; // 缺少结束标记，视作未闭合
+
+    blocks.push({
+      startLine: start + 1,
+      endLine: k + 1,
+      ours: ours.join("\n"),
+      theirs: theirs.join("\n"),
+    });
+    i = k + 1;
+  }
+
+  return blocks;
+}
+
+/**
+ * 将所有冲突块替换为 theirs，保留冲突块之外的原有内容（与 git checkout --theirs 的冲突块语义一致）。
+ */
+export function acceptTheirs(content) {
+  const blocks = parseConflictBlocks(content);
+  if (blocks.length === 0) return content;
+
+  const lines = content.split("\n");
+  // 从后往前替换，避免行号偏移
+  for (let b = blocks.length - 1; b >= 0; b--) {
+    const { startLine, endLine, theirs } = blocks[b];
+    const replacement = theirs === "" ? [] : theirs.split("\n");
+    lines.splice(startLine - 1, endLine - startLine + 1, ...replacement);
+  }
+  return lines.join("\n");
+}
+
+export function hasConflictMarkers(content) {
+  return content
+    .split("\n")
+    .some((line) => isStartMarker(line) || isEndMarker(line));
+}
 
 // 无脑接受 incoming 的文件列表及其策略
 // "markers"  - 解析冲突标记，只替换冲突块，保留非冲突区域（适合 package.json 等），类似 vscode 的 "Accept Incoming Changes" 功能
@@ -71,50 +162,13 @@ function acceptIncomingWhole(file) {
 // 解析冲突标记，保留非冲突区域，冲突块取 theirs
 function resolveConflictMarkers(file) {
   const content = readFileSync(file, "utf-8");
-  const regex = /<<<<<<<[^\n]*\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>>[^\n]*/g;
-  let result = "";
-  let lastIndex = 0;
-  let match;
-
-  while ((match = regex.exec(content)) !== null) {
-    // 保留冲突块之前的非冲突内容
-    result += content.slice(lastIndex, match.index);
-    // 冲突块取 theirs
-    result += match[2];
-
-    lastIndex = match.index + match[0].length;
-  }
-
-  // 保留最后一个冲突块之后的非冲突内容
-  result += content.slice(lastIndex);
-  writeFileSync(file, result, "utf-8");
+  writeFileSync(file, acceptTheirs(content), "utf-8");
 }
 
 // 暂存文件
 function stageFile(file) {
   console.log(colorize("green", `   - [stash] 暂存: ${file}`));
   exec(`git add "${file}"`);
-}
-
-// 解析冲突块
-function parseConflictMarkers(file) {
-  if (!existsSync(file)) return [];
-
-  const content = readFileSync(file, "utf-8");
-  const regex = /<<<<<<<[^\n]*\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>>[^\n]*/g;
-  const conflicts = [];
-  let match;
-
-  while ((match = regex.exec(content)) !== null) {
-    conflicts.push({
-      ours: match[1],
-      theirs: match[2],
-      startIndex: match.index,
-      endIndex: match.index + match[0].length,
-    });
-  }
-
-  return conflicts;
 }
 
 // 处理冲突文件：只做 git 操作，不生成翻译条目
@@ -150,7 +204,7 @@ function handleConflictFiles() {
     }
 
     // 普通 markdown 文件的冲突：直接用 theirs 替换冲突块
-    const conflicts = parseConflictMarkers(file);
+    const conflicts = parseConflictBlocks(readFileSync(file, "utf-8"));
 
     if (conflicts.length === 0) {
       console.log(colorize("cyan", `   - [无冲突] ✓ `));
@@ -158,33 +212,10 @@ function handleConflictFiles() {
       return;
     }
 
-    // 计算行号，逐块替换冲突区域为 theirs
-    let content = readFileSync(file, "utf-8");
-
-    const withLines = conflicts.map((c) => {
-      const startLine = content.slice(0, c.startIndex).split("\n").length;
-      const endLine = content.slice(0, c.endIndex).split("\n").length;
-      return { ...c, startLine, endLine };
-    });
-
-    withLines.sort((a, b) => a.startLine - b.startLine);
-
-    const lines = content.split("\n");
-    let offset = 0;
-
-    for (const c of withLines) {
+    for (const c of conflicts) {
       console.log(colorize("green", `  冲突块 #${c.startLine}`));
-
-      const adjStart = c.startLine + offset;
-      const adjEnd = c.endLine + offset;
-      const origLen = adjEnd - adjStart + 1;
-      const theirLines = c.theirs.replace(/\r\n/g, "\n").split("\n");
-
-      lines.splice(adjStart - 1, origLen, ...theirLines);
-      offset += theirLines.length - origLen;
     }
-
-    writeFileSync(file, lines.join("\n"), "utf-8");
+    writeFileSync(file, acceptTheirs(readFileSync(file, "utf-8")), "utf-8");
     stageFile(file);
   });
 }
@@ -231,6 +262,10 @@ function generateTodo() {
     `git diff --cached --name-only --diff-filter=AM -- ":(glob)src/**/*.md"`,
   );
   const stagedFiles = stagedOutput.split("\n").filter(Boolean);
+  const { already_synced_files } = readState();
+  const alreadySynced = new Set(
+    (already_synced_files || "").split(",").map((f) => f.trim()).filter(Boolean),
+  );
 
   if (stagedFiles.length === 0) {
     console.log(colorize("cyan", "\n没有需要翻译的文件"));
@@ -243,6 +278,12 @@ function generateTodo() {
   let lastFile = "";
 
   for (const file of stagedFiles) {
+    // main 已经同步过的文件保持 main 的内容，不再进入翻译队列
+    if (alreadySynced.has(file)) {
+      console.log(`   ⏭️ ${file} (main 已同步，跳过)`);
+      continue;
+    }
+
     const entries = parseDiffHunks(
       exec(`git diff --cached --unified=0 -- "${file}"`),
     );
