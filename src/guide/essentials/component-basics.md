@@ -148,7 +148,7 @@ import ButtonCounter from './ButtonCounter.vue'
 组件可以被重用任意多次：
 
 ```vue-html
-<h1>Here is a child component!</h1>
+<h1>Here are many child components!</h1>
 <ButtonCounter />
 <ButtonCounter />
 <ButtonCounter />
