@@ -419,7 +419,7 @@ export default {
 
 `pick` 会在第一个按钮选中时被设为 `first`，在第二个按钮选中时被设为 `second`。
 
-### 选择器选项 {#select-options-2}
+### 选择器选项 {#select-options}
 
 ```vue-html
 <select v-model="selected">
