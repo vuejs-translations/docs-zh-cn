@@ -203,7 +203,7 @@ watch(
 
 #### `aria-labelledby` {#aria-labelledby}
 
-使用 [`aria-labelledby`](https://developer.mozilla.org/zh-CN/docs/Web/Accessibility/ARIA/Reference/Attributes/aria-labelledby) 类似于 `aria-label`，除非标签文本在屏幕上可见。它通过 `id` 与其他元素配对，你可以链接多个 `id`：
+[`aria-labelledby`](https://developer.mozilla.org/zh-CN/docs/Web/Accessibility/ARIA/Reference/Attributes/aria-labelledby) 的用法类似于 `aria-label`，区别在于，当标签文本在屏幕上可见时，可以用 `aria-labelledby` 通过 `id` 引用这些文本所在的元素。你可以同时引用多个 `id`：
 
 ```vue-html
 <form
