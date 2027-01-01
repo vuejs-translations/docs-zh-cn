@@ -462,7 +462,7 @@ export default {
 
 我们期望能渲染成这样：
 
-:::danger This is an Error for Demo Purposes
+:::danger 这是一个用于演示的错误
 Something bad happened.
 :::
 
